@@ -1,1 +1,98 @@
 
+name: Central Python Repository Tester
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  test-all:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Install GitHub CLI
+        run: sudo apt-get update && sudo apt-get install -y gh
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Discover and test repositories
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          USERNAME="Shrikrishna-dhebe-12"
+
+          repos=$(gh repo list "$USERNAME" \
+            --visibility public \
+            --limit 1000 \
+            --json nameWithOwner \
+            --jq '.[].nameWithOwner')
+
+          echo "## Python Repository Test Report" >> "$GITHUB_STEP_SUMMARY"
+
+          while IFS= read -r repo; do
+            [ -z "$repo" ] && continue
+
+            dir=$(mktemp -d)
+            echo "Testing $repo"
+
+            if ! git clone --depth 1 \
+              "https://github.com/$repo.git" "$dir/repo"; then
+              echo "- ❌ $repo: Clone failed" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+
+            cd "$dir/repo"
+
+            if ! find . -type f -name "*.py" \
+              -not -path "*/.git/*" | grep -q .; then
+              echo "- ⏭️ $repo: No Python files" >> "$GITHUB_STEP_SUMMARY"
+              cd "$GITHUB_WORKSPACE"
+              continue
+            fi
+
+            python -m venv "$dir/venv"
+            PY="$dir/venv/bin/python"
+            PIP="$dir/venv/bin/pip"
+
+            status="PASS"
+
+            if [ -f requirements.txt ]; then
+              if ! "$PIP" install -r requirements.txt; then
+                status="FAIL - Dependencies"
+              fi
+            fi
+
+            if [ "$status" = "PASS" ]; then
+              if ! "$PY" -m compileall -q .; then
+                status="FAIL - Syntax"
+              fi
+            fi
+
+            test_file=$(find . -type f \
+              \( -name "test_*.py" -o -name "*_test.py" \) \
+              -not -path "*/.git/*" | head -1)
+
+            if [ "$status" = "PASS" ] && [ -n "$test_file" ]; then
+              "$PIP" install pytest
+
+              if ! "$PY" -m pytest -q; then
+                status="FAIL - Tests"
+              fi
+            elif [ "$status" = "PASS" ]; then
+              status="PASS - Syntax only"
+            fi
+
+            echo "- $status: $repo" >> "$GITHUB_STEP_SUMMARY"
+
+            cd "$GITHUB_WORKSPACE"
+
+          done <<< "$repos"
+
