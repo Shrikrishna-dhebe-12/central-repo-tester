@@ -1,98 +1,154 @@
 
-name: Central Python Repository Tester
+name: Central Python Repository Auto Tester
 
 on:
-  workflow_dispatch:
   schedule:
-    - cron: "0 3 * * *"
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: central-repo-auto-tester
+  cancel-in-progress: false
 
 jobs:
   test-all:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Install GitHub CLI
-        run: sudo apt-get update && sudo apt-get install -y gh
+      - name: Checkout Central Repository
+        uses: actions/checkout@v5
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
-      - name: Discover and test repositories
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Detect New Public Pushes and Test
         shell: bash
+        env:
+          GITHUB_USERNAME: Shrikrishna-dhebe-12
         run: |
-          USERNAME="Shrikrishna-dhebe-12"
+          set -uo pipefail
 
-          repos=$(gh repo list "$USERNAME" \
-            --visibility public \
-            --limit 1000 \
-            --json nameWithOwner \
-            --jq '.[].nameWithOwner')
+          mkdir -p .state
+          STATE_FILE=".state/processed.json"
 
-          echo "## Python Repository Test Report" >> "$GITHUB_STEP_SUMMARY"
+          if [ ! -f "$STATE_FILE" ]; then
+            echo '{}' > "$STATE_FILE"
+          fi
 
-          while IFS= read -r repo; do
-            [ -z "$repo" ] && continue
+          EVENTS_FILE=$(mktemp)
 
+          curl -fsSL --retry 3 \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/users/${GITHUB_USERNAME}/events/public?per_page=100" \
+            -o "$EVENTS_FILE"
+
+          echo "## Automatic Repository Test Report" >> "$GITHUB_STEP_SUMMARY"
+
+          mapfile -t pushes < <(
+            jq -r '
+              [
+                .[]
+                | select(
+                    .type == "PushEvent"
+                    and (.payload.head // "") != ""
+                    and (.payload.ref // "" | startswith("refs/heads/"))
+                  )
+              ]
+              | group_by([.repo.name, .payload.ref])
+              | map(max_by(.created_at))
+              | .[]
+              | [.repo.name, .payload.ref, .payload.head]
+              | @tsv
+            ' "$EVENTS_FILE"
+          )
+
+          for item in "${pushes[@]}"; do
+
+            IFS=$'\t' read -r repo ref sha <<< "$item"
+
+            key="${repo}|${ref}"
+
+            previous=$(jq -r --arg key "$key" '.[$key] // ""' "$STATE_FILE")
+
+            if [ "$previous" = "$sha" ]; then
+              continue
+            fi
+
+            branch="${ref#refs/heads/}"
             dir=$(mktemp -d)
-            echo "Testing $repo"
 
-            if ! git clone --depth 1 \
-              "https://github.com/$repo.git" "$dir/repo"; then
-              echo "- ❌ $repo: Clone failed" >> "$GITHUB_STEP_SUMMARY"
+            echo "Testing new push: $repo ($branch)"
+
+            if ! git clone --quiet --depth 1 \
+              --branch "$branch" \
+              "https://github.com/${repo}.git" "$dir/repo"; then
+              echo "-  $repo: Clone failed" >> "$GITHUB_STEP_SUMMARY"
               continue
             fi
 
-            cd "$dir/repo"
+            status="PASS - Syntax only"
 
-            if ! find . -type f -name "*.py" \
-              -not -path "*/.git/*" | grep -q .; then
-              echo "- ⏭️ $repo: No Python files" >> "$GITHUB_STEP_SUMMARY"
-              cd "$GITHUB_WORKSPACE"
-              continue
-            fi
+            python_files=$(find "$dir/repo" \
+              -type f -name "*.py" \
+              -not -path "*/.git/*" -print -quit)
 
-            python -m venv "$dir/venv"
-            PY="$dir/venv/bin/python"
-            PIP="$dir/venv/bin/pip"
+            if [ -z "$python_files" ]; then
+              status="SKIPPED - No Python files"
+            else
 
-            status="PASS"
+              python -m venv "$dir/venv"
+              PY="$dir/venv/bin/python"
+              PIP="$dir/venv/bin/pip"
 
-            if [ -f requirements.txt ]; then
-              if ! "$PIP" install -r requirements.txt; then
-                status="FAIL - Dependencies"
+              if [ -f "$dir/repo/requirements.txt" ]; then
+                if ! "$PIP" install -r "$dir/repo/requirements.txt"; then
+                  status="FAIL - Dependencies"
+                fi
+              fi
+
+              if [[ "$status" == PASS* ]]; then
+                if ! "$PY" -m compileall -q "$dir/repo"; then
+                  status="FAIL - Syntax"
+                fi
+              fi
+
+              test_file=$(find "$dir/repo" -type f \
+                \( -name "test_*.py" -o -name "*_test.py" \) \
+                -not -path "*/.git/*" -print -quit)
+
+              if [[ "$status" == PASS* ]] && [ -n "$test_file" ]; then
+
+                if ! "$PIP" install pytest; then
+                  status="FAIL - Pytest installation"
+                elif ! (cd "$dir/repo" && "$PY" -m pytest -q); then
+                  status="FAIL - Tests"
+                else
+                  status="PASS - Syntax + Pytest"
+                fi
+
               fi
             fi
 
-            if [ "$status" = "PASS" ]; then
-              if ! "$PY" -m compileall -q .; then
-                status="FAIL - Syntax"
-              fi
-            fi
+            echo "- **$status**: $repo ($branch)" >> "$GITHUB_STEP_SUMMARY"
 
-            test_file=$(find . -type f \
-              \( -name "test_*.py" -o -name "*_test.py" \) \
-              -not -path "*/.git/*" | head -1)
+            jq --arg key "$key" --arg sha "$sha" \
+              '.[$key] = $sha' "$STATE_FILE" > "$STATE_FILE.tmp"
 
-            if [ "$status" = "PASS" ] && [ -n "$test_file" ]; then
-              "$PIP" install pytest
+            mv "$STATE_FILE.tmp" "$STATE_FILE"
 
-              if ! "$PY" -m pytest -q; then
-                status="FAIL - Tests"
-              fi
-            elif [ "$status" = "PASS" ]; then
-              status="PASS - Syntax only"
-            fi
+          done
 
-            echo "- $status: $repo" >> "$GITHUB_STEP_SUMMARY"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-            cd "$GITHUB_WORKSPACE"
+          git add "$STATE_FILE"
 
-          done <<< "$repos"
-
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update automatic test state"
+            git push
+          fi
