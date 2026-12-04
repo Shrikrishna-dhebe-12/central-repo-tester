@@ -33,24 +33,18 @@ jobs:
         env:
           GITHUB_USERNAME: Shrikrishna-dhebe-12
         run: |
-          set -euo pipefail
-
+          set -uo pipefail
           mkdir -p .state
           STATE_FILE=".state/processed.json"
-
           if [ ! -f "$STATE_FILE" ]; then
             echo '{}' > "$STATE_FILE"
           fi
-
           EVENTS_FILE=$(mktemp)
-
           curl -fsSL --retry 3 \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/users/${GITHUB_USERNAME}/events/public?per_page=100" \
             -o "$EVENTS_FILE"
-
           echo "## Automatic Repository Test Report" >> "$GITHUB_STEP_SUMMARY"
-
           mapfile -t pushes < <(
             jq -r '
               [
@@ -68,55 +62,45 @@ jobs:
               | @tsv
             ' "$EVENTS_FILE"
           )
-
           for item in "${pushes[@]}"; do
             IFS=$'\t' read -r repo ref sha <<< "$item"
-
-            key="${repo}|${ref}"
+            key="${repo}${ref}"
             previous=$(jq -r --arg key "$key" '.[$key] // ""' "$STATE_FILE")
-
             if [ "$previous" = "$sha" ]; then
               continue
             fi
-
             branch="${ref#refs/heads/}"
             dir=$(mktemp -d)
-
             echo "Testing new push: $repo ($branch)"
-
             if ! git clone --quiet --depth 1 \
               --branch "$branch" \
               "https://github.com/${repo}.git" "$dir/repo"; then
-              echo "- Clone failed: $repo ($branch)" >> "$GITHUB_STEP_SUMMARY"
+              echo "- $repo: Clone failed" >> "$GITHUB_STEP_SUMMARY"
               continue
             fi
-
             status="PASS - Syntax only"
-
-            if ! find "$dir/repo" -type f -name "*.py" \
-              -not -path "*/.git/*" -print -quit | grep -q .; then
+            python_files=$(find "$dir/repo" \
+              -type f -name "*.py" \
+              -not -path "*/.git/*" -print -quit)
+            if [ -z "$python_files" ]; then
               status="SKIPPED - No Python files"
             else
               python -m venv "$dir/venv"
               PY="$dir/venv/bin/python"
               PIP="$dir/venv/bin/pip"
-
               if [ -f "$dir/repo/requirements.txt" ]; then
                 if ! "$PIP" install -r "$dir/repo/requirements.txt"; then
                   status="FAIL - Dependencies"
                 fi
               fi
-
               if [[ "$status" == PASS* ]]; then
                 if ! "$PY" -m compileall -q "$dir/repo"; then
                   status="FAIL - Syntax"
                 fi
               fi
-
               test_file=$(find "$dir/repo" -type f \
                 \( -name "test_*.py" -o -name "*_test.py" \) \
                 -not -path "*/.git/*" -print -quit)
-
               if [[ "$status" == PASS* ]] && [ -n "$test_file" ]; then
                 if ! "$PIP" install pytest; then
                   status="FAIL - Pytest installation"
@@ -127,12 +111,9 @@ jobs:
                 fi
               fi
             fi
-
             echo "- **$status**: $repo ($branch)" >> "$GITHUB_STEP_SUMMARY"
-
             jq --arg key "$key" --arg sha "$sha" \
               '.[$key] = $sha' "$STATE_FILE" > "$STATE_FILE.tmp"
-
             mv "$STATE_FILE.tmp" "$STATE_FILE"
           done
 
@@ -140,46 +121,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          mkdir -p .state
-          cp .state/processed.json "$RUNNER_TEMP/local-processed.json"
-
+          git add .state/processed.json
+          if git diff --cached --quiet; then
+            echo "State is unchanged."
+            exit 0
+          fi
+          git commit -m "chore: update automatic test state"
           for attempt in 1 2 3 4 5; do
             git fetch origin main
-            git reset --hard origin/main
-
-            mkdir -p .state
-
-            if git show origin/main:.state/processed.json > "$RUNNER_TEMP/remote-processed.json" 2>/dev/null; then
-              :
-            else
-              echo '{}' > "$RUNNER_TEMP/remote-processed.json"
-            fi
-
-            jq -s '.[0] * .[1]' \
-              "$RUNNER_TEMP/remote-processed.json" \
-              "$RUNNER_TEMP/local-processed.json" \
-              > .state/processed.json
-
-            git add .state/processed.json
-
-            if git diff --cached --quiet; then
-              echo "State is unchanged."
-              exit 0
-            fi
-
-            git commit -m "chore: update automatic test state"
-
+            git rebase origin/main
             if git push origin HEAD:main; then
               echo "State pushed successfully."
               exit 0
             fi
-
             sleep 2
           done
-
           echo "Failed to push state after 5 attempts" >&2
           exit 1
